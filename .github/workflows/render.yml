@@ -1,0 +1,142 @@
+name: Render Bat Tay 16x9
+
+on:
+  workflow_dispatch:
+    inputs:
+      phan:
+        description: "Phần cần render"
+        default: nua-sau
+        type: choice
+        options:
+          - nua-sau
+          - nua-dau
+          - ca-video
+      so_may:
+        description: "Số máy chạy song song (tối đa 20)"
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      chunks: ${{ steps.plan.outputs.chunks }}
+      total: ${{ steps.plan.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Giải nén và kiểm tra đủ file
+        run: |
+          set -euo pipefail
+          test -f project.zip || { echo "::error::Thiếu project.zip ở thư mục gốc của repo"; exit 1; }
+          unzip -q -o project.zip
+          for f in render_chunk.py requirements.txt engine/fonts/Baloo2.ttf engine/renderer/shaders/costume.glsl stories/bat-tay/scene.py stories/bat-tay/cast.py stories/bat-tay/opening.py stories/bat-tay/kit.py stories/bat-tay/part2.py engine/environments/town.py stories/bat-tay/voice.mp3; do
+            test -s "bat-tay/$f" || { echo "::error::Thiếu bat-tay/$f"; exit 1; }
+          done
+          python -m pip install -q -r bat-tay/requirements.txt
+      - name: Chia khung
+        id: plan
+        env:
+          MAX: ${{ inputs.so_may }}
+          PHAN: ${{ inputs.phan }}
+        run: |
+          set -euo pipefail
+          python bat-tay/render_chunk.py plan --max "$MAX" --part "$PHAN" > plan.json
+          cat plan.json
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          p = json.load(open("plan.json"))
+          print("total=%d" % p["total"])
+          print("chunks=" + json.dumps(p["chunks"]))
+          PY
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJSON(needs.plan.outputs.chunks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cài đặt
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri
+          python -m pip install -q -r bat-tay/requirements.txt
+      - name: Render
+        env:
+          ID: ${{ matrix.chunk.id }}
+          START: ${{ matrix.chunk.start }}
+          END: ${{ matrix.chunk.end }}
+        run: |
+          set -euo pipefail
+          mkdir -p chunks
+          NAME=$(printf 'chunk_%03d.mp4' "$ID")
+          python bat-tay/render_chunk.py render --start "$START" --end "$END" --out "$GITHUB_WORKSPACE/chunks/$NAME"
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "chunks/$NAME" | tr -dc 0-9)
+          echo "$NAME: $N khung"
+          test "$N" -eq $((END - START)) || { echo "::error::$NAME thiếu khung"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk.id }}
+          path: chunks/*.mp4
+          if-no-files-found: error
+          retention-days: 2
+
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cài đặt
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q -r bat-tay/requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Ghép hình và tiếng
+        env:
+          TOTAL: ${{ needs.plan.outputs.total }}
+          PHAN: ${{ inputs.phan }}
+        run: |
+          set -euo pipefail
+          ls -la chunks
+          for f in $(ls chunks/*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy video.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 video.mp4 | tr -dc 0-9)
+          echo "Ghép được $N/$TOTAL khung"
+          test "$N" -eq "$TOTAL" || { echo "::error::Sai số khung sau khi ghép"; exit 1; }
+          python bat-tay/render_chunk.py audio --part "$PHAN" --out "$GITHUB_WORKSPACE/mix.wav"
+          mkdir -p out
+          ffmpeg -v error -y -i video.mp4 -i mix.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k -movflags +faststart "out/bat-tay-$PHAN-16x9.mp4"
+          ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames:format=duration,size -of default=nw=1 "out/bat-tay-$PHAN-16x9.mp4"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bat-tay-${{ inputs.phan }}-16x9
+          path: out/*.mp4
+          if-no-files-found: warn
